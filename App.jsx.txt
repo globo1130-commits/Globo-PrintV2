@@ -1,0 +1,730 @@
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { Loader2, Send, FileText, User, Settings, CheckCircle, Upload, Trash2, Image as ImageIcon, Download, RotateCw, ZoomIn, ZoomOut, Move } from 'lucide-react';
+
+// Constantes globales
+const WHATSAPP_NUMBER = '522222077829';
+const initialPersonalData = { name: '', lastName: '', phone: '' };
+const initialConfig = {
+    size: 'Carta',
+    paperType: 'Bond',
+    colorMode: 'Color',
+    copies: 1,
+    duplex: 'Una cara',
+    pageRange: '',
+};
+
+const paperSizes = ['Carta', 'Oficio', 'Tabloide'];
+const paperTypes = ['Bond', 'Opalina delgada', 'Opalina gruesa', 'Fotográfico mate', 'Fotográfico brilloso'];
+const colorModes = ['Color', 'Blanco y Negro'];
+const duplexOptions = ['Una cara', 'Dos caras'];
+
+// Constantes de Canvas (Tamaño Carta - 21.59 x 27.94 cm, escala 3px=1mm)
+const SCALE = 3;
+const CARTA_WIDTH_MM = 215.9;
+const CARTA_HEIGHT_MM = 279.4;
+const MARGIN_MM = 5;
+
+// Componente: WorkCanvas (Mesa de Trabajo)
+const WorkCanvas = ({ images, setImages }) => {
+    const canvasRef = useRef(null);
+    const [dragging, setDragging] = useState(null); // id de imagen
+    const [resizing, setResizing] = useState(null); // id de imagen
+    const [selectedImage, setSelectedImage] = useState(null); // id de imagen
+    const [offset, setOffset] = useState({ x: 0, y: 0 }); // Offset para drag
+    const loadedImages = useRef({}); // Referencias a los objetos Image del DOM para el canvas
+
+    // --- Dimensiones del Canvas (valores memorizados) ---
+    const canvasWidth = useMemo(() => CARTA_WIDTH_MM * SCALE, []);
+    const canvasHeight = useMemo(() => CARTA_HEIGHT_MM * SCALE, []);
+    const margin = useMemo(() => MARGIN_MM * SCALE, []);
+    const HANDLE_SIZE = 8; // Tamaño de los puntos de redimensionamiento
+
+    // Función auxiliar para obtener las coordenadas del mouse relativas al canvas
+    const getCanvasCoords = (e) => {
+        const rect = canvasRef.current.getBoundingClientRect();
+        return {
+            x: e.clientX - rect.left,
+            y: e.clientY - rect.top,
+        };
+    };
+
+    // Función para verificar si un punto está sobre un handle de resize
+    const isOverHandle = (x, y, img) => {
+        const handleBox = (hx, hy) => ({
+            x: hx - HANDLE_SIZE / 2,
+            y: hy - HANDLE_SIZE / 2,
+            w: HANDLE_SIZE,
+            h: HANDLE_SIZE
+        });
+
+        // Coordenadas de los handles (esquinas)
+        const handles = [
+            handleBox(img.x, img.y), // Top-Left
+            handleBox(img.x + img.width, img.y), // Top-Right
+            handleBox(img.x, img.y + img.height), // Bottom-Left
+            handleBox(img.x + img.width, img.y + img.height) // Bottom-Right
+        ];
+
+        for (let i = 0; i < handles.length; i++) {
+            const h = handles[i];
+            if (x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h) {
+                return i + 1; // Devolver índice del handle (1-4)
+            }
+        }
+        return 0; // No hay handle
+    };
+
+    // Función para verificar si un punto está dentro de la imagen
+    const isOverImage = (x, y, img) => {
+        return x >= img.x && x <= img.x + img.width &&
+               y >= img.y && y <= img.y + img.height;
+    };
+    
+    // Función para manejar la subida de imágenes
+    const handleImageUpload = useCallback((e) => {
+        const files = Array.from(e.target.files);
+        files.forEach(file => {
+            const reader = new FileReader();
+            reader.onload = (event) => {
+                const img = new window.Image();
+                img.onload = () => {
+                    // Cargar en la referencia global para evitar parpadeos
+                    loadedImages.current[Date.now()] = img; 
+                    
+                    const newId = Date.now() + Math.random();
+                    setImages(prev => [...prev, {
+                        id: newId,
+                        src: event.target.result,
+                        x: margin + 50,
+                        y: margin + 50,
+                        width: 150,
+                        height: 150 * (img.height / img.width),
+                        rotation: 0,
+                        originalWidth: img.width,
+                        originalHeight: img.height
+                    }]);
+                    setSelectedImage(newId);
+                };
+                img.src = event.target.result;
+            };
+            reader.readAsDataURL(file);
+        });
+    }, [margin, setImages]);
+
+    // Lógica al presionar el mouse
+    const handleMouseDown = useCallback((e) => {
+        e.preventDefault();
+        const { x, y } = getCanvasCoords(e);
+        // Buscamos la imagen más 'superior' que fue clicada (simulando z-index)
+        const clickedImage = images.slice().reverse().find(img => isOverImage(x, y, img));
+
+        if (clickedImage) {
+            setSelectedImage(clickedImage.id);
+            const handleIndex = isOverHandle(x, y, clickedImage);
+
+            if (handleIndex) {
+                // Modo Redimensionar
+                setResizing({ id: clickedImage.id, handle: handleIndex });
+            } else {
+                // Modo Arrastrar
+                setDragging(clickedImage.id);
+                const rect = canvasRef.current.getBoundingClientRect();
+                setOffset({
+                    x: e.clientX - rect.left - clickedImage.x,
+                    y: e.clientY - rect.top - clickedImage.y
+                });
+            }
+
+            // Mover la imagen seleccionada al final del array (mayor Z-index)
+            setImages(prev => [
+                ...prev.filter(img => img.id !== clickedImage.id),
+                clickedImage
+            ]);
+            
+        } else {
+            setSelectedImage(null);
+            setDragging(null);
+            setResizing(null);
+        }
+    }, [images, setImages]);
+
+    // Lógica al mover el mouse
+    const handleMouseMove = useCallback((e) => {
+        e.preventDefault();
+        const { x: mouseX, y: mouseY } = getCanvasCoords(e);
+        const canvas = canvasRef.current;
+        
+        if (dragging) {
+            const rect = canvas.getBoundingClientRect();
+            const newX = e.clientX - rect.left - offset.x;
+            const newY = e.clientY - rect.top - offset.y;
+
+            setImages(prev => prev.map(img =>
+                img.id === dragging
+                    ? {
+                        ...img,
+                        x: Math.max(margin, Math.min(newX, canvasWidth - margin - img.width)),
+                        y: Math.max(margin, Math.min(newY, canvasHeight - margin - img.height))
+                    }
+                    : img
+            ));
+        } else if (resizing) {
+            setImages(prev => prev.map(img => {
+                if (img.id === resizing.id) {
+                    let newWidth = img.width;
+                    let newHeight = img.height;
+                    const aspectRatio = img.originalWidth / img.originalHeight;
+
+                    // Lógica de Redimensionamiento (ajustando para mantener aspecto)
+                    // Solo para el handle 4 (Bottom-Right) por simplicidad
+                    if (resizing.handle === 4) {
+                         newWidth = Math.max(50, mouseX - img.x);
+                         newHeight = newWidth / aspectRatio;
+                    }
+
+                    return { 
+                        ...img, 
+                        width: newWidth, 
+                        height: newHeight,
+                        // Clamp x, y to margins (evitar que se salgan)
+                        x: Math.max(margin, Math.min(img.x, canvasWidth - margin - newWidth)),
+                        y: Math.max(margin, Math.min(img.y, canvasHeight - margin - newHeight)),
+                    };
+                }
+                return img;
+            }));
+        } else if (selectedImage) {
+            // Cambiar cursor si se está sobre un handle o la imagen seleccionada
+            const selected = images.find(img => img.id === selectedImage);
+            if (isOverHandle(mouseX, mouseY, selected)) {
+                canvas.style.cursor = 'nwse-resize';
+            } else if (isOverImage(mouseX, mouseY, selected)) {
+                 canvas.style.cursor = 'move';
+            } else {
+                canvas.style.cursor = 'default';
+            }
+        } else {
+            canvas.style.cursor = 'default';
+        }
+    }, [dragging, resizing, offset, margin, canvasWidth, canvasHeight, images, selectedImage]);
+
+    // Lógica al soltar el mouse
+    const handleMouseUp = useCallback(() => {
+        setDragging(null);
+        setResizing(null);
+        if (canvasRef.current) {
+            canvasRef.current.style.cursor = 'default';
+        }
+    }, []);
+    
+    // Lógica para redibujar el canvas
+    useEffect(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+
+        const ctx = canvas.getContext('2d');
+        
+        // --- Redibujado del Fondo y Márgenes ---
+        ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+        
+        // Área con márgenes (zona imprimible) - línea punteada
+        ctx.strokeStyle = '#e5e7eb';
+        ctx.setLineDash([5, 5]);
+        ctx.lineWidth = 2;
+        ctx.strokeRect(margin, margin, canvasWidth - margin * 2, canvasHeight - margin * 2);
+        ctx.setLineDash([]);
+        
+        // Borde exterior
+        ctx.strokeStyle = '#9ca3af';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(0, 0, canvasWidth, canvasHeight);
+
+        // --- Dibujar Imágenes ---
+        images.forEach(img => {
+            const image = loadedImages.current[img.id];
+            if (!image || !image.complete) {
+                // Si la imagen no está cargada, la cargamos (solo debería pasar al inicio)
+                const tempImg = new window.Image();
+                tempImg.onload = () => {
+                    loadedImages.current[img.id] = tempImg;
+                    setImages([...images]); // Forzar re-render (ineficiente, pero necesario si el onload falla)
+                };
+                tempImg.src = img.src;
+                return;
+            }
+
+            ctx.save();
+            
+            // Aplicar transformación de rotación
+            const centerX = img.x + img.width / 2;
+            const centerY = img.y + img.height / 2;
+            ctx.translate(centerX, centerY);
+            ctx.rotate((img.rotation * Math.PI) / 180);
+            ctx.translate(-centerX, -centerY);
+            
+            ctx.drawImage(image, img.x, img.y, img.width, img.height);
+            
+            // --- Borde de selección y handles ---
+            if (selectedImage === img.id) {
+                ctx.strokeStyle = '#3b82f6';
+                ctx.lineWidth = 3;
+                ctx.strokeRect(img.x - 2, img.y - 2, img.width + 4, img.height + 4);
+                
+                // Puntos de esquina para resize
+                ctx.fillStyle = '#3b82f6';
+                const hs = HANDLE_SIZE;
+                ctx.fillRect(img.x - hs/2, img.y - hs/2, hs, hs); // TL
+                ctx.fillRect(img.x + img.width - hs/2, img.y - hs/2, hs, hs); // TR
+                ctx.fillRect(img.x - hs/2, img.y + img.height - hs/2, hs, hs); // BL
+                ctx.fillRect(img.x + img.width - hs/2, img.y + img.height - hs/2, hs, hs); // BR
+            }
+            
+            ctx.restore();
+        });
+        
+    }, [images, selectedImage, canvasWidth, canvasHeight, margin]); // Dependencias esenciales
+
+    // --- Funciones de Control ---
+    const deleteImage = (imageId) => {
+        setImages(prev => prev.filter(img => img.id !== imageId));
+        delete loadedImages.current[imageId];
+        if (selectedImage === imageId) setSelectedImage(null);
+    };
+
+    const rotateImage = (imageId) => {
+        setImages(prev => prev.map(img =>
+            img.id === imageId ? { ...img, rotation: (img.rotation + 90) % 360 } : img
+        ));
+    };
+
+    const resizeImage = (imageId, scale) => {
+        setImages(prev => prev.map(img => {
+            if (img.id === imageId) {
+                const aspectRatio = img.originalWidth / img.originalHeight;
+                const newWidth = Math.max(50, img.width * scale);
+                const newHeight = newWidth / aspectRatio;
+
+                // Limitar posición para que no se salga
+                const newX = Math.max(margin, Math.min(img.x, canvasWidth - margin - newWidth));
+                const newY = Math.max(margin, Math.min(img.y, canvasHeight - margin - newHeight));
+
+                return { ...img, width: newWidth, height: newHeight, x: newX, y: newY };
+            }
+            return img;
+        }));
+    };
+
+    const downloadCanvas = () => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        
+        // Crear un canvas temporal sin bordes de selección para la descarga
+        const tempCanvas = document.createElement('canvas');
+        tempCanvas.width = canvasWidth;
+        tempCanvas.height = canvasHeight;
+        const tempCtx = tempCanvas.getContext('2d');
+        
+        // Dibujar elementos sin la selección
+        tempCtx.fillStyle = '#ffffff';
+        tempCtx.fillRect(0, 0, canvasWidth, canvasHeight);
+        
+        images.forEach(img => {
+            const image = loadedImages.current[img.id];
+            if (image) {
+                tempCtx.save();
+                const centerX = img.x + img.width / 2;
+                const centerY = img.y + img.height / 2;
+                tempCtx.translate(centerX, centerY);
+                tempCtx.rotate((img.rotation * Math.PI) / 180);
+                tempCtx.translate(-centerX, -centerY);
+                tempCtx.drawImage(image, img.x, img.y, img.width, img.height);
+                tempCtx.restore();
+            }
+        });
+
+        const link = document.createElement('a');
+        link.download = 'composicion-globo-print.png';
+        link.href = tempCanvas.toDataURL('image/png');
+        link.click();
+    };
+
+    return (
+        <div className="space-y-4">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+                <div>
+                    <h3 className="font-semibold text-gray-700">Mesa de Trabajo (Tamaño Carta)</h3>
+                    <p className="text-xs text-gray-500">21.59 x 27.94 cm • Márgenes: 0.5cm por lado</p>
+                </div>
+                <div className="flex gap-2">
+                    {images.length > 0 && (
+                        <button
+                            onClick={downloadCanvas}
+                            className="bg-green-500 text-white px-4 py-2 rounded-lg hover:bg-green-600 transition flex items-center gap-2 text-sm"
+                        >
+                            <Download className="w-4 h-4" />
+                            Descargar PNG
+                        </button>
+                    )}
+                    <label className="cursor-pointer bg-blue-500 text-white px-4 py-2 rounded-lg hover:bg-blue-600 transition flex items-center gap-2 text-sm">
+                        <ImageIcon className="w-4 h-4" />
+                        Agregar Imagen
+                        <input
+                            type="file"
+                            multiple
+                            accept="image/*"
+                            onChange={handleImageUpload}
+                            className="hidden"
+                        />
+                    </label>
+                </div>
+            </div>
+
+            <div className="border-2 border-gray-300 rounded-xl p-4 bg-gray-50 overflow-auto">
+                <canvas
+                    ref={canvasRef}
+                    width={canvasWidth}
+                    height={canvasHeight}
+                    onMouseDown={handleMouseDown}
+                    onMouseMove={handleMouseMove}
+                    onMouseUp={handleMouseUp}
+                    onMouseLeave={handleMouseUp}
+                    className={`shadow-lg bg-white ${dragging || resizing ? 'cursor-grabbing' : 'cursor-default'}`}
+                    style={{ maxWidth: '100%', height: 'auto', touchAction: 'none' }}
+                />
+            </div>
+
+            {/* Panel de control de imágenes */}
+            {images.length > 0 && (
+                <div className="space-y-3 p-4 bg-white rounded-xl shadow-inner border border-gray-100">
+                    <h4 className="text-sm font-medium text-gray-700">Control de Imágenes ({images.length}):</h4>
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                        {images.map((img, idx) => (
+                            <div
+                                key={img.id}
+                                onClick={() => setSelectedImage(img.id)}
+                                className={`p-3 rounded-lg border-2 transition cursor-pointer ${selectedImage === img.id ? 'border-blue-500 shadow-md bg-blue-50' : 'border-gray-200 hover:border-gray-300'}`}
+                            >
+                                <div className="flex items-center justify-between mb-2">
+                                    <span className="text-sm font-semibold text-gray-700 flex items-center gap-2">
+                                        <Move className="w-4 h-4 text-gray-500" />
+                                        Imagen {idx + 1}
+                                    </span>
+                                    <button
+                                        onClick={(e) => { e.stopPropagation(); deleteImage(img.id); }}
+                                        className="text-red-500 hover:text-red-700 transition hover:bg-red-50 p-1 rounded"
+                                        title="Eliminar Imagen"
+                                    >
+                                        <Trash2 className="w-4 h-4" />
+                                    </button>
+                                </div>
+                                <div className="flex gap-2 mt-1">
+                                    <button
+                                        onClick={(e) => { e.stopPropagation(); rotateImage(img.id); }}
+                                        className="flex-1 bg-blue-500 text-white px-2 py-1 rounded-lg hover:bg-blue-600 transition flex items-center justify-center gap-1 text-xs"
+                                        title="Rotar 90°"
+                                    >
+                                        <RotateCw className="w-4 h-4" />
+                                        Rotar
+                                    </button>
+                                    <button
+                                        onClick={(e) => { e.stopPropagation(); resizeImage(img.id, 1.2); }}
+                                        className="bg-green-500 text-white px-2 py-1 rounded-lg hover:bg-green-600 transition flex items-center justify-center text-xs"
+                                        title="Aumentar Tamaño"
+                                    >
+                                        <ZoomIn className="w-4 h-4" />
+                                    </button>
+                                    <button
+                                        onClick={(e) => { e.stopPropagation(); resizeImage(img.id, 0.8); }}
+                                        className="bg-orange-500 text-white px-2 py-1 rounded-lg hover:bg-orange-600 transition flex items-center justify-center text-xs"
+                                        title="Reducir Tamaño"
+                                    >
+                                        <ZoomOut className="w-4 h-4" />
+                                    </button>
+                                </div>
+                                <p className="text-xs text-gray-500 mt-2">
+                                    Dimensión: {(img.width/SCALE).toFixed(1)}x{(img.height/SCALE).toFixed(1)} mm • Rotación: {img.rotation}°
+                                </p>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            )}
+            
+            {images.length === 0 && (
+                <div className="text-center py-8 text-gray-400 border-2 border-dashed border-gray-200 rounded-xl bg-gray-50">
+                    <ImageIcon className="w-12 h-12 mx-auto mb-2 opacity-50" />
+                    <p className="text-sm">¡Empieza a diseñar! Carga tus imágenes para componer tu hoja.</p>
+                </div>
+            )}
+        </div>
+    );
+};
+
+// Componente: App (Formulario Principal)
+const App = () => {
+    const [personalData, setPersonalData] = useState(initialPersonalData);
+    const [printConfig, setPrintConfig] = useState(initialConfig);
+    const [file, setFile] = useState(null);
+    const [canvasImages, setCanvasImages] = useState([]);
+    const [orderReady, setOrderReady] = useState(false);
+    const [message, setMessage] = useState('');
+    const [loading, setLoading] = useState(false);
+
+    // Validación del formulario (usando useMemo)
+    const isFormValid = useMemo(() => 
+        personalData.name.trim() !== '' &&
+        personalData.lastName.trim() !== '' &&
+        /^(\d{10,})$/.test(personalData.phone) && // Simple check for 10 digits or more
+        (file !== null || canvasImages.length > 0)
+    , [personalData, file, canvasImages.length]);
+
+    // Handlers
+    const handlePersonalDataChange = (e) => {
+        const { name, value } = e.target;
+        setPersonalData(prev => ({ ...prev, [name]: value }));
+        setOrderReady(false);
+        setMessage('');
+    };
+
+    const handleConfigChange = (e) => {
+        const { name, value } = e.target;
+        // Convertir copias a número y asegurar que es positivo
+        const newValue = name === 'copies' ? Math.max(1, parseInt(value) || 1) : value;
+        setPrintConfig(prev => ({ ...prev, [name]: newValue }));
+        setOrderReady(false);
+        setMessage('');
+    };
+
+    const handleFileChange = (e) => {
+        setFile(null); // Resetear el archivo primero
+        if (e.target.files.length > 0) {
+            const selectedFile = e.target.files[0];
+            const validExtensions = ['pdf', 'jpg', 'jpeg', 'png'];
+            const fileExtension = selectedFile.name.split('.').pop().toLowerCase();
+
+            if (!validExtensions.includes(fileExtension)) {
+                setMessage('Error: Solo se aceptan PDF, JPG y PNG.');
+                return;
+            }
+
+            // Desactivar el canvas si se carga un archivo único (puede ser una UX alternativa)
+            // setCanvasImages([]);
+            setFile(selectedFile);
+            setOrderReady(false);
+            setMessage('');
+        }
+    };
+
+    const handlePrepareOrder = () => {
+        setLoading(true);
+        setMessage('');
+
+        if (!isFormValid) {
+            setLoading(false);
+            setMessage('Error: Asegúrate de completar Nombre, Apellido, un Teléfono válido y subir un archivo o componer en el Canvas.');
+            return;
+        }
+
+        // Simular un pequeño tiempo de "procesamiento"
+        setTimeout(() => {
+            setLoading(false);
+            setOrderReady(true);
+            setMessage('¡Pedido listo! Ahora debes hacer dos pasos: 1. Enviar configuración por WhatsApp. 2. Enviar el archivo (o la imagen del canvas si la descargaste).');
+        }, 500);
+    };
+
+    // Construcción del mensaje de WhatsApp
+    const whatsappLink = useMemo(() => {
+        const { name, lastName, phone } = personalData;
+        const { size, paperType, colorMode, copies, duplex, pageRange } = printConfig;
+
+        let summaryText = `*Nuevo Pedido Globo Print*%0A%0A`;
+        summaryText += `*Cliente:* ${name} ${lastName}%0A`;
+        summaryText += `*Teléfono:* ${phone}%0A%0A`;
+        summaryText += `*--- Configuración de Impresión ---*%0A`;
+        
+        if (file) {
+            summaryText += `*Fuente:* Archivo: ${file.name} (${(file.size / 1024).toFixed(0)} KB)%0A`;
+        }
+        if (canvasImages.length > 0) {
+            summaryText += `*Fuente:* Composición de ${canvasImages.length} imagen(es) en canvas%0A`;
+        }
+        
+        summaryText += `*Tamaño:* ${size}%0A`;
+        summaryText += `*Papel:* ${paperType}%0A`;
+        summaryText += `*Modo:* ${colorMode}%0A`;
+        summaryText += `*Caras:* ${duplex}%0A`;
+        summaryText += `*Copias:* ${copies}%0A`;
+        if (pageRange) summaryText += `*Rango:* ${pageRange}%0A`;
+        summaryText += `%0A`;
+        summaryText += `_ATENCIÓN: El archivo/imagen debe enviarse en un mensaje aparte._`;
+
+        return `https://wa.me/${WHATSAPP_NUMBER}?text=${summaryText}`;
+    }, [personalData, printConfig, file, canvasImages.length]);
+
+    // Componentes de formulario simplificados
+    const InputField = ({ label, name, type = 'text', value, onChange, required = false }) => (
+        <div className="flex flex-col mb-4">
+            <label htmlFor={name} className="text-sm font-medium text-gray-700 mb-1">
+                {label} {required && <span className="text-red-500">*</span>}
+            </label>
+            <input
+                type={type}
+                id={name}
+                name={name}
+                value={value}
+                onChange={onChange}
+                required={required}
+                className="px-3 py-2 border border-gray-300 rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500 transition duration-150 disabled:bg-gray-50"
+            />
+        </div>
+    );
+
+    const SelectField = ({ label, name, value, onChange, options }) => (
+        <div className="flex flex-col mb-4">
+            <label htmlFor={name} className="text-sm font-medium text-gray-700 mb-1">
+                {label}
+            </label>
+            <select
+                id={name}
+                name={name}
+                value={value}
+                onChange={onChange}
+                className="px-3 py-2 border border-gray-300 rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white transition duration-150"
+            >
+                {options.map(option => (
+                    <option key={option} value={option}>{option}</option>
+                ))}
+            </select>
+        </div>
+    );
+
+    return (
+        <div className="min-h-screen bg-gradient-to-br from-blue-50 to-teal-50 flex items-center justify-center p-4">
+            <div className="w-full max-w-5xl bg-white p-8 rounded-2xl shadow-2xl space-y-10">
+                <div className="text-center mb-8">
+                    <h1 className="text-4xl font-extrabold text-blue-600 tracking-tight">
+                        <span className="bg-clip-text text-transparent bg-gradient-to-r from-blue-600 to-teal-500">Globo Print</span> 🚀
+                    </h1>
+                    <p className="text-gray-500 mt-2">Formulario de Pedido de Impresión Rápida</p>
+                </div>
+
+                {/* 1. Identificación del Cliente */}
+                <section>
+                    <h2 className="text-2xl font-bold mb-5 text-gray-800 flex items-center border-b pb-2">
+                        <User className="w-6 h-6 mr-3 text-blue-600" /> 1. Datos del Cliente
+                    </h2>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <InputField label="Nombre" name="name" value={personalData.name} onChange={handlePersonalDataChange} required />
+                        <InputField label="Apellido" name="lastName" value={personalData.lastName} onChange={handlePersonalDataChange} required />
+                        <InputField label="Celular (WhatsApp)" name="phone" type="tel" value={personalData.phone} onChange={handlePersonalDataChange} required />
+                    </div>
+                </section>
+
+                {/* 2. Mesa de Trabajo */}
+                <section>
+                    <h2 className="text-2xl font-bold mb-5 text-gray-800 flex items-center border-b pb-2">
+                        <ImageIcon className="w-6 h-6 mr-3 text-blue-600" /> 2. Mesa de Trabajo (Diseño en Hoja Carta)
+                    </h2>
+                    <WorkCanvas images={canvasImages} setImages={setCanvasImages} />
+                    <p className="text-xs text-gray-400 mt-3">
+                        *Nota: Si diseñas en la mesa de trabajo, debes **Descargar** la imagen compuesta y enviarla por WhatsApp después de enviar la configuración.
+                    </p>
+                </section>
+                
+                {/* 3. O Carga un Archivo */}
+                <section>
+                    <h2 className="text-2xl font-bold mb-5 text-gray-800 flex items-center border-b pb-2">
+                        <FileText className="w-6 h-6 mr-3 text-blue-600" /> 3. O Carga tu Archivo (PDF, JPG, PNG)
+                    </h2>
+                    <div className="mb-4">
+                        <div className="flex flex-col items-center justify-center p-6 border-2 border-dashed border-gray-300 rounded-xl bg-gray-50 hover:bg-gray-100 transition duration-200">
+                            <Upload className="w-8 h-8 text-blue-500 mb-2" />
+                            <input type="file" onChange={handleFileChange} accept=".pdf,.jpg,.jpeg,.png" className="hidden" id="file-upload" />
+                            <label htmlFor="file-upload" className="cursor-pointer bg-blue-500 text-white px-4 py-2 rounded-full font-medium hover:bg-blue-600 transition">
+                                {file ? 'Cambiar Archivo' : 'Seleccionar Archivo'}
+                            </label>
+                            {file && (
+                                <p className="mt-2 text-sm text-gray-600 font-semibold flex items-center gap-2">
+                                    <CheckCircle className="w-4 h-4 text-green-500" />
+                                    {file.name} ({(file.size / 1024).toFixed(0)} KB)
+                                </p>
+                            )}
+                            {!file && canvasImages.length === 0 && (
+                                <p className="mt-2 text-sm text-red-500">Obligatorio: Sube un archivo **o** diseña en la Mesa de Trabajo.</p>
+                            )}
+                        </div>
+                    </div>
+                </section>
+
+                {/* 4. Configuración de Impresión */}
+                <section>
+                    <h2 className="text-2xl font-bold mb-5 text-gray-800 flex items-center border-b pb-2">
+                        <Settings className="w-6 h-6 mr-3 text-blue-600" /> 4. Configuración de Impresión
+                    </h2>
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                        <SelectField label="Tamaño de Hoja" name="size" value={printConfig.size} onChange={handleConfigChange} options={paperSizes} />
+                        <SelectField label="Tipo de Papel" name="paperType" value={printConfig.paperType} onChange={handleConfigChange} options={paperTypes} />
+                        <SelectField label="Color o B/N" name="colorMode" value={printConfig.colorMode} onChange={handleConfigChange} options={colorModes} />
+                        <SelectField label="Impresión a" name="duplex" value={printConfig.duplex} onChange={handleConfigChange} options={duplexOptions} />
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <InputField label="Número de Copias" name="copies" type="number" value={printConfig.copies} onChange={handleConfigChange} required />
+                        <InputField label="Rango de Páginas (Ej: 1-5, 8)" name="pageRange" value={printConfig.pageRange} onChange={handleConfigChange} />
+                    </div>
+                </section>
+                
+                {/* 5. Botón de Preparación y Enviar */}
+                <div className="pt-4">
+                    <button
+                        onClick={handlePrepareOrder}
+                        disabled={!isFormValid || orderReady || loading}
+                        className={`w-full py-4 rounded-xl font-bold text-lg shadow-lg transition duration-150 flex items-center justify-center ${
+                            !isFormValid || loading ? 'bg-gray-400 text-gray-600 cursor-not-allowed' : orderReady ? 'bg-green-600 text-white' : 'bg-blue-600 text-white hover:bg-blue-700'
+                        }`}
+                    >
+                        {loading ? (
+                            <><Loader2 className="w-6 h-6 mr-3 animate-spin" /> Procesando...</>
+                        ) : orderReady ? (
+                            <><CheckCircle className="w-6 h-6 mr-3" /> Pedido Listo</>
+                        ) : (
+                            <>Preparar Pedido <Send className="w-6 h-6 ml-3" /></>
+                        )}
+                    </button>
+
+                    {message && (
+                        <div className={`mt-4 p-3 rounded-lg text-center font-medium ${message.startsWith('Error') ? 'bg-red-100 text-red-700 border border-red-300' : 'bg-blue-100 text-blue-700 border border-blue-300'}`}>
+                            {message}
+                        </div>
+                    )}
+
+                    {orderReady && (
+                        <section className="bg-green-50 p-6 rounded-xl shadow-inner border border-green-200 mt-6 animate-in">
+                            <h2 className="text-xl font-bold mb-4 text-green-700 flex items-center">
+                                <CheckCircle className="w-6 h-6 mr-3" /> ¡Paso Final: Enviar a WhatsApp!
+                            </h2>
+                            <p className="text-gray-700 mb-6">
+                                **1. CONFIGURACIÓN:** Haz clic en el botón de abajo para enviar los detalles.
+                            </p>
+                            <a
+                                href={whatsappLink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="w-full block text-center bg-teal-500 text-white py-4 rounded-xl font-bold text-lg shadow-xl hover:bg-teal-600 transition duration-150 flex items-center justify-center mb-4"
+                            >
+                                Enviar Configuración <Send className="w-6 h-6 ml-3" />
+                            </a>
+                            <p className="text-gray-700 font-bold">
+                                **2. ARCHIVO/IMAGEN:** Envía el archivo original o la imagen descargada del canvas en un mensaje APARTE.
+                            </p>
+                        </section>
+                    )}
+                </div>
+            </div>
+        </div>
+    );
+};
+
+export default App;
